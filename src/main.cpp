@@ -3,6 +3,7 @@
 //   nsv verify  <pseudo.c> [--script replies.json]
 //   nsv many    <dir/>     [--script replies.json]
 // Dual-IDA: pass --module-dir and/or --decomp-dir for file dumps.
+#include "nsv/source.hpp"
 #include "nsv/ida.hpp"
 #include "nsv/loop.hpp"
 #include "nsv/verify.hpp"
@@ -24,10 +25,12 @@ static ModelFn make_scripted(const std::string& path) {
   auto text = read_file(path);
   auto doc = json::parse(text);
   auto replies = std::make_shared<std::vector<std::string>>();
-  if (doc.is_array())
-    for (auto& v : doc.arr())
+  if (doc.is_array()) {
+    for (auto& v : doc.arr()) {
       if (v.is_string()) replies->push_back(v.str());
       else replies->push_back(json::dump(v));
+    }
+  }
   auto idx = std::make_shared<size_t>(0);
   return [replies, idx](const std::string&) -> std::string {
     if (replies->empty()) return R"({"proposals":[]})";
@@ -92,7 +95,7 @@ int main(int argc, char** argv) {
         std::cout << "  - " << to_string(p.kind) << " " << p.target << ": " << why << "\n";
       std::cout << "--- rewritten ---\n" << r.rewritten;
     } else if (cmd == "many") {
-      FileIdaSource src(argv[2], IdaSurface::Decompiler);
+      FileIdaSource src(argv[2], Surface::Pseudocode);
       std::map<std::string, std::string> codes;
       for (auto& f : src.list_functions())
         if (!f.pseudocode.empty()) codes[f.name] = f.pseudocode;
@@ -107,15 +110,15 @@ int main(int argc, char** argv) {
         if (a == "--decomp-dir" && i + 1 < argc) decomp_dir = argv[++i];
         if (a == "--module-dir" && i + 1 < argc) module_dir = argv[++i];
       }
-      std::unique_ptr<IdaSource> d, m;
-      if (!decomp_dir.empty()) d = std::make_unique<FileIdaSource>(decomp_dir, IdaSurface::Decompiler);
-      if (!module_dir.empty()) m = std::make_unique<FileIdaSource>(module_dir, IdaSurface::Module);
+      std::unique_ptr<FunctionSource> d, m;
+      if (!decomp_dir.empty()) d = std::make_unique<FileIdaSource>(decomp_dir, Surface::Pseudocode);
+      if (!module_dir.empty()) m = std::make_unique<FileIdaSource>(module_dir, Surface::Disasm);
       DualIdaSource dual(std::move(d), std::move(m));
       auto fns = dual.list_functions();
       std::cout << "dual-IDA functions: " << fns.size() << "\n";
       for (auto& f : fns)
         std::cout << "  " << f.name
-                  << " source=" << (f.source == IdaSurface::Decompiler ? "decomp" : "module")
+                  << " source=" << (f.source == Surface::Pseudocode ? "decomp" : "module")
                   << " pseudo=" << (f.pseudocode.empty() ? "no" : "yes")
                   << " disasm=" << (f.disasm.empty() ? "no" : "yes") << "\n";
     } else {

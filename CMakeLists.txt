@@ -13,6 +13,7 @@ add_library(nsv_core STATIC
   src/verify.cpp
   src/loop.cpp
   src/ida.cpp
+  src/source.cpp
 )
 target_include_directories(nsv_core PUBLIC include)
 target_compile_options(nsv_core PUBLIC -Wall -Wextra -Wpedantic)

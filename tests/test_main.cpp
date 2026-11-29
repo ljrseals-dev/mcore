@@ -164,6 +164,146 @@ void test_json_roundtrip_memory() {
   CHECK(mem2.find("rename_func:UIS_Delete") != nullptr);
 }
 
+// Bug 1: local widths must not leak across functions.
+// Only explicit g: symbols share a global max-width entry.
+void test_width_per_function_not_global_a1() {
+  std::string f1 = R"(
+int foo(int a1) {
+  short v = *(short *)a1;
+  return v;
+}
+)";
+  std::string f2 = R"(
+int bar(int a1) {
+  int v = *(int *)a1;
+  return v;
+}
+)";
+  std::map<std::string, std::string> codes{{"foo", f1}, {"bar", f2}};
+
+  Proposal t_foo;
+  t_foo.kind = Kind::SetType;
+  t_foo.target = "a1";
+  t_foo.ctype = "u16";
+  t_foo.confidence = 0.9;
+  t_foo.function = "foo";
+
+  Proposal t_bar;
+  t_bar.kind = Kind::SetType;
+  t_bar.target = "a1";
+  t_bar.ctype = "u16";
+  t_bar.confidence = 0.9;
+  t_bar.function = "bar";
+
+  auto mr = verify_many(codes, {t_foo, t_bar});
+  bool foo_ok = false, bar_rejected = false;
+  for (auto& p : mr.per_function["foo"].accepted)
+    if (p.kind == Kind::SetType && p.ctype == "u16") foo_ok = true;
+  for (auto& [p, why] : mr.per_function["bar"].rejected)
+    if (p.kind == Kind::SetType) bar_rejected = true;
+  CHECK(foo_ok);
+  CHECK(bar_rejected);
+}
+
+// Bug 2: untagged proposals must not be broadcast to every function.
+void test_untagged_proposals_not_broadcast() {
+  std::string f1 = R"(
+int foo(int a1) {
+  return a1;
+}
+)";
+  std::string f2 = R"(
+int bar(int a1) {
+  return a1;
+}
+)";
+  std::map<std::string, std::string> codes{{"foo", f1}, {"bar", f2}};
+
+  Proposal r;
+  r.kind = Kind::RenameVar;
+  r.target = "a1";
+  r.name = "handle";
+  r.confidence = 0.9;
+  // intentionally untagged: function == ""
+
+  auto mr = verify_many(codes, {r});
+  int accept_count = 0;
+  for (auto& [fn, vr] : mr.per_function)
+    for (auto& p : vr.accepted)
+      if (p.kind == Kind::RenameVar && p.name == "handle") ++accept_count;
+  CHECK(accept_count == 0);
+}
+
+// Bug 3: after global resolution, earlier functions must not keep a stale
+// weak accept that Memory later overturned.
+void test_two_phase_conflict_resolution() {
+  std::string alpha = R"(
+int alpha(int a1) {
+  UIS_Delete(a1);
+  return 0;
+}
+)";
+  std::string beta = R"(
+int beta(int a1) {
+  UIS_Delete(a1);
+  return 0;
+}
+)";
+  std::map<std::string, std::string> codes{{"alpha", alpha}, {"beta", beta}};
+
+  Proposal weak;
+  weak.kind = Kind::RenameFunc;
+  weak.target = "UIS_Delete";
+  weak.name = "weak_delete";
+  weak.confidence = 0.6;
+  weak.function = "alpha";
+
+  Proposal strong;
+  strong.kind = Kind::RenameFunc;
+  strong.target = "UIS_Delete";
+  strong.name = "ui_delete";
+  strong.confidence = 0.95;
+  strong.function = "beta";
+
+  auto mr = verify_many(codes, {weak, strong});
+  const auto* fact = mr.memory.find("rename_func:UIS_Delete");
+  CHECK(fact != nullptr);
+  if (fact) CHECK(fact->proposal.name == "ui_delete");
+
+  bool alpha_has_weak = false;
+  for (auto& p : mr.per_function["alpha"].accepted)
+    if (p.kind == Kind::RenameFunc && p.name == "weak_delete") alpha_has_weak = true;
+  CHECK(!alpha_has_weak);
+
+  bool beta_has_strong = false;
+  for (auto& p : mr.per_function["beta"].accepted)
+    if (p.kind == Kind::RenameFunc && p.name == "ui_delete") beta_has_strong = true;
+  CHECK(beta_has_strong);
+}
+
+// Bug 4: evidence bonus must be threaded into try_accept_shared from verify_many.
+void test_evidence_bonus_applied() {
+  Memory mem;
+  Proposal weak;
+  weak.kind = Kind::RenameFunc;
+  weak.target = "UIS_Delete";
+  weak.name = "old_name";
+  weak.confidence = 0.70;
+  auto r1 = mem.try_accept_shared(weak, "f1", 0.0);
+  CHECK(r1.ok);
+
+  Proposal contender;
+  contender.kind = Kind::RenameFunc;
+  contender.target = "UIS_Delete";
+  contender.name = "ui_delete";
+  contender.confidence = 0.70;
+  auto r2 = mem.try_accept_shared(contender, "f2", 0.25);
+  CHECK(r2.ok);
+  const auto* fact = mem.find("rename_func:UIS_Delete");
+  CHECK(fact != nullptr);
+  if (fact) CHECK(fact->proposal.name == "ui_delete");
+}
+
 int main() {
   test_parse();
   test_gates();
@@ -172,6 +312,10 @@ int main() {
   test_memory_max_width();
   test_loop_scripted();
   test_json_roundtrip_memory();
+  test_width_per_function_not_global_a1();
+  test_untagged_proposals_not_broadcast();
+  test_two_phase_conflict_resolution();
+  test_evidence_bonus_applied();
   if (g_fail) {
     std::cerr << g_fail << " check(s) failed\n";
     return 1;
@@ -179,3 +323,7 @@ int main() {
   std::cout << "all checks passed\n";
   return 0;
 }
+
+// --- Failing tests for verify_many bugs (must fail before the fix patch) ---
+
+// Bug 1: width tracking keyed by raw base name "a1" leaks across functions.
